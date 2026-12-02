@@ -1,968 +1,1003 @@
-# Laboratorul 4: Scalarea căii de citire a Dashboard-ului
+# LAB 5 – Modelarea Dashboard-ului și definirea API-ului
 
 ## Scopul laboratorului
 
-Aplicarea conceptelor din Lecția 5.
+Scopul acestui laborator este modelarea datelor și definirea API-ului HTTP pentru aplicația Personal Investment Dashboard. În cadrul laboratorului sunt descrise entitățile principale, relațiile dintre acestea, endpoint-urile necesare, modelele de cereri și răspunsuri, precum și generarea documentației OpenAPI.
 
-În acest laborator se realizează:
-- Scalarea serviciului Dashboard și a bazei de date Market Data Store.
-- Alegerea metodei de distribuire a cererilor către instanțele disponibile.
-- Proiectarea a două cazuri de utilizare pentru Cache, folosind memoria locală și Redis.
-- Definirea regulilor de actualizare și expirare a datelor.
-- Actualizarea diagramei Container View din laboratorul 3.
+Se păstrează deciziile arhitecturale stabilite în laboratoarele 1–4, inclusiv utilizarea unui furnizor extern de date bursiere, procesul de colectare a datelor și mecanismul de cache.
 
-Se păstrează cerințele de calitate stabilite în laboratorul 2 și limitele sistemului definite în laboratorul 3.
+Fluxul general al proiectului este:
+
+`Data model → Endpoints → Source definitions → OpenAPI → Client flow`
 
 ---
 
-## 1. Scalarea serviciului și distribuirea cererilor
+# 1. Descrierea modelului de date
 
-### 1.1. Calcularea capacității necesare pentru Stock price
+## 1.1. Entitățile principale
 
-În cazul celor 3.000 de utilizatori, sistemul generează 600 de cereri pe secundă (RPS) pentru citirea prețurilor acțiunilor (Stock price).
+Pentru funcționarea aplicației Personal Investment Dashboard sunt necesare următoarele entități:
 
-Pentru acest laborator trebuie inclusă o rezervă de capacitate de 20%.
-
-Calculăm capacitatea necesară:
-
-```text
-Capacitate necesară = 600 x 1,20
-                    = 720 RPS
-```
-
-Prin urmare, sistemul trebuie să poată procesa 720 RPS.
-
-O singură instanță Dashboard poate procesa în siguranță 250 RPS, respectând cerința de latență.
-
-Calculăm numărul minim de instanțe necesare în condiții normale:
-
-```text
-Număr instanțe = ceil(720 / 250)
-               = ceil(2,88)
-               = 3 instanțe
-```
-
-Totuși, cerința laboratorului precizează că sistemul trebuie să păstreze capacitatea necesară chiar și atunci când o instanță se oprește.
-
-Verificăm capacitatea după pierderea unei instanțe:
-
-```text
-3 instanțe rămase x 250 RPS = 750 RPS
-```
-
-750 RPS este mai mare decât capacitatea necesară de 720 RPS.
-
-Prin urmare, trebuie să pornim inițial cu patru instanțe:
-
-```text
-Număr total instanțe = 3 + 1
-                     = 4 instanțe
-```
-
-**Decizie finală:** Sistemul va avea minimum 4 instanțe Dashboard în stare READY. Dacă una dintre instanțe se oprește, celelalte trei vor putea procesa până la 750 RPS, păstrând rezerva de capacitate necesară.
-
-### 1.2. Configurarea scalării orizontale (HPA)
-
-Aleg scalarea orizontală, deoarece aplicația Dashboard poate rula pe mai multe instanțe independente, care execută aceeași funcționalitate.
-
-Horizontal Pod Autoscaler (HPA) monitorizează utilizarea resurselor și poate crește numărul de instanțe atunci când cererea crește.
-
-Configurația propusă, folosind valorile din exemplul HPA al Lecției 5:
-
-| Parametru | Valoare |
+| Entitate | Descriere |
 |---|---|
-| Număr inițial de instanțe | 4 |
-| Număr minim de instanțe | 4 |
-| Număr maxim de instanțe | 10 |
-| CPU request | 500m |
-| Memory request | 512Mi |
-| CPU limit | 1 CPU |
-| Memory limit | 1Gi |
-| Țintă utilizare CPU | 60% |
-| Readiness probe | `/ready` |
+| Stock | Reprezintă o acțiune disponibilă pe piață. |
+| PriceSnapshot | Păstrează ultimul preț acceptat pentru fiecare acțiune. |
+| DailyPriceBar | Păstrează istoricul zilnic al prețurilor. |
+| Watchlist | Reprezintă lista privată de acțiuni a utilizatorului. |
+| WatchlistItem | Reprezintă o acțiune adăugată în Watchlist. |
+| SyncRun | Înregistrează procesele de sincronizare cu furnizorul extern de date. |
 
-HPA monitorizează utilizarea CPU și poate adăuga instanțe atunci când încărcarea crește.
+## 1.2. Descrierea entităților și a câmpurilor
 
-Readiness probe verifică dacă o instanță este pregătită să primească cereri.
+### 1. Stock
 
-Doar instanțele sănătoase și pregătite vor primi cereri noi.
+Entitatea Stock conține informațiile despre acțiunile disponibile în sistem.
 
-Capacitatea de 250 RPS pentru fiecare instanță este considerată valabilă pentru resursele indicate, conform ipotezelor laboratorului.
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| stock_id | Identificator unic al acțiunii | stk_001 | Nu este permisă |
+| symbol | Simbol bursier | AAPL | Nu este permisă |
+| name | Denumirea companiei | Apple Inc. | Nu este permisă |
+| exchange | Bursa la care este listată | NASDAQ | Nu este permisă |
+| currency | Moneda utilizată | USD | Nu este permisă |
+| sector | Domeniul de activitate | Technology | Poate lipsi |
+| active | Indică dacă acțiunea este activă | true | Nu este permisă |
+| instrument_type | Tipul instrumentului | COMMON_STOCK | Nu este permisă |
+| updated_at | Data ultimei actualizări | 2026-12-01T15:00:00Z | Nu este permisă |
 
-### 1.3. Alegerea Load Balancer-ului
+### 2. PriceSnapshot
 
-Aleg un Load Balancer de nivel 7 (L7), folosind metoda Round Robin.
+Entitatea PriceSnapshot păstrează ultima observație de preț acceptată pentru o acțiune.
 
-L7 funcționează la nivel HTTP și poate analiza cererile înainte de a le transmite către o instanță Dashboard.
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| price_id | Identificator unic | px_9001 | Nu este permisă |
+| stock_id | Acțiunea asociată | stk_001 | Nu este permisă |
+| price | Ultimul preț acceptat | 201.25 | Poate lipsi |
+| currency | Moneda prețului | USD | Nu este permisă |
+| provider_time | Ora furnizată de provider | 2026-12-01T15:00:00Z | Nu este permisă |
+| accepted_at | Ora acceptării în sistem | 2026-12-01T15:00:03Z | Nu este permisă |
+| source | Sursa datelor | Market Data Provider | Nu este permisă |
+| market_status | Starea pieței | OPEN | Poate lipsi |
+| active | Indică dacă observația este acceptată | true | Nu este permisă |
 
-Metoda Round Robin distribuie cererile pe rând între instanțele disponibile.
+Dacă prețul nu este disponibil sau datele sunt prea vechi, sistemul returnează valoarea `null`, nu valoarea zero.
+
+### 3. DailyPriceBar
+
+Entitatea DailyPriceBar păstrează istoricul prețurilor pentru fiecare acțiune.
+
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| bar_id | Identificator unic | bar_1001 | Nu este permisă |
+| stock_id | Acțiunea asociată | stk_001 | Nu este permisă |
+| interval_start | Începutul intervalului | 2026-12-01T00:00:00Z | Nu este permisă |
+| open | Prețul de deschidere | 200.10 | Poate lipsi |
+| high | Prețul maxim | 201.40 | Poate lipsi |
+| low | Prețul minim | 199.80 | Poate lipsi |
+| close | Prețul de închidere | 201.25 | Poate lipsi |
+| volume | Volumul tranzacțiilor | 125000 | Poate lipsi |
+| currency | Moneda | USD | Nu este permisă |
+| provider_time | Timpul furnizorului | 2026-12-01T15:00:00Z | Nu este permisă |
+| accepted_at | Momentul acceptării | 2026-12-01T15:00:04Z | Nu este permisă |
+
+### 4. Watchlist
+
+Watchlist reprezintă lista privată de acțiuni a utilizatorului.
+
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| watchlist_id | Identificatorul listei | wl_501 | Nu este permisă |
+| owner_subject | Identificatorul utilizatorului autentificat | usr_abc123 | Nu este permisă |
+| name | Numele listei | My Watchlist | Nu este permisă |
+| created_at | Data creării | 2026-11-01T10:00:00Z | Nu este permisă |
+| updated_at | Data ultimei modificări | 2026-12-01T15:00:00Z | Nu este permisă |
+
+### 5. WatchlistItem
+
+WatchlistItem reprezintă o acțiune adăugată în lista utilizatorului.
+
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| watchlist_item_id | Identificator unic | wli_7001 | Nu este permisă |
+| watchlist_id | Lista asociată | wl_501 | Nu este permisă |
+| stock_id | Acțiunea adăugată | stk_001 | Nu este permisă |
+| added_at | Data adăugării | 2026-12-01T15:05:00Z | Nu este permisă |
+| position | Poziția în listă | 1 | Nu este permisă |
+
+### 6. SyncRun
+
+SyncRun înregistrează procesele de sincronizare realizate de Collector cu furnizorul extern de date.
+
+| Câmp | Semnificație | Exemplu | Valoare lipsă |
+|---|---|---|---|
+| sync_run_id | Identificatorul sincronizării | sync_300 | Nu este permisă |
+| provider | Furnizorul de date | Market Data Provider | Nu este permisă |
+| started_at | Începutul sincronizării | 2026-12-01T15:00:00Z | Nu este permisă |
+| finished_at | Sfârșitul sincronizării | 2026-12-01T15:00:05Z | Poate lipsi |
+| status | Starea procesului | SUCCESS | Nu este permisă |
+| records_received | Numărul înregistrărilor primite | 500 | Nu este permisă |
+| records_accepted | Numărul înregistrărilor acceptate | 498 | Nu este permisă |
+| error_code | Codul erorii | null | Poate lipsi |
+
+## 1.3. Relațiile dintre entități
+
+Relațiile dintre entități sunt următoarele:
+
+- Un Stock poate avea mai multe PriceSnapshot.
+- Un Stock poate avea mai multe DailyPriceBar.
+- Un utilizator poate deține o listă Watchlist.
+- O Watchlist poate conține mai multe WatchlistItem.
+- Fiecare WatchlistItem este asociat unui singur Stock.
+- Un SyncRun poate produce și valida date pentru mai multe acțiuni.
+
+Utilizatorul autentificat este considerat o identitate externă. Nu este necesar un tabel local User și nu sunt necesare endpoint-uri pentru autentificare.
+
+## 1.4. Diagrama ER
+
+```mermaid
+erDiagram
+    EXTERNAL_AUTHENTICATED_USER ||--o| WATCHLIST : owns
+    WATCHLIST ||--o{ WATCHLIST_ITEM : contains
+    STOCK ||--o{ WATCHLIST_ITEM : included_in
+    STOCK ||--o{ PRICE_SNAPSHOT : has
+    STOCK ||--o{ DAILY_PRICE_BAR : has
+    SYNC_RUN ||--o{ PRICE_SNAPSHOT : validates
+    SYNC_RUN ||--o{ DAILY_PRICE_BAR : produces
+
+    EXTERNAL_AUTHENTICATED_USER {
+        string subject PK
+    }
+
+    WATCHLIST {
+        string watchlist_id PK
+        string owner_subject FK
+        string name
+        datetime created_at
+        datetime updated_at
+    }
+
+    WATCHLIST_ITEM {
+        string watchlist_item_id PK
+        string watchlist_id FK
+        string stock_id FK
+        datetime added_at
+        int position
+    }
+
+    STOCK {
+        string stock_id PK
+        string symbol UK
+        string name
+        string exchange
+        string currency
+        string sector
+        boolean active
+        string instrument_type
+        datetime updated_at
+    }
+
+    PRICE_SNAPSHOT {
+        string price_id PK
+        string stock_id FK
+        decimal price
+        string currency
+        datetime provider_time
+        datetime accepted_at
+        string source
+        string market_status
+        boolean active
+    }
+
+    DAILY_PRICE_BAR {
+        string bar_id PK
+        string stock_id FK
+        datetime interval_start
+        decimal open
+        decimal high
+        decimal low
+        decimal close
+        int volume
+        string currency
+        datetime provider_time
+        datetime accepted_at
+    }
+
+    SYNC_RUN {
+        string sync_run_id PK
+        string provider
+        datetime started_at
+        datetime finished_at
+        string status
+        int records_received
+        int records_accepted
+        string error_code
+    }
+```
+
+## 1.5. Valori stocate și valori calculate
+
+Este important să facem diferența dintre datele stocate în baza de date și valorile calculate de aplicație.
+
+**Valori stocate:**
+
+- Simbolul și numele companiei.
+- Prețurile acceptate.
+- Volumul tranzacțiilor.
+- Ora furnizorului de date.
+- Ora acceptării datelor.
+- Informațiile despre Watchlist.
+- Informațiile despre sincronizare.
+
+**Valori calculate:**
+
+- `age_seconds` – vechimea datelor în secunde.
+- `change_percent` – modificarea procentuală a prețului.
+- `watchlist_count` – numărul acțiunilor din Watchlist.
+- `trending_rank` – poziția acțiunii în lista Trending.
+- `availability` – disponibilitatea datelor.
+- `next_cursor` – informația pentru următoarea pagină.
+
+## 1.6. Regula de clasificare Trending
+
+Lista Trending conține acțiunile care prezintă cea mai mare activitate pe piață.
+
+Clasificarea se bazează pe trei factori:
+
+1. Modificarea procentuală a prețului.
+2. Volumul tranzacțiilor.
+3. Numărul tranzacțiilor, dacă această informație este disponibilă.
+
+Formula utilizată este:
+
+```text
+trending_score =
+0.50 * normalized_abs_change +
+0.35 * normalized_relative_volume +
+0.15 * normalized_trade_count
+```
+
+Acțiunile sunt ordonate descrescător după `trending_score`.
+
+Datele vechi sau invalide nu sunt incluse în lista Trending.
+
+## 1.7. Reguli privind prospețimea datelor
+
+Sistemul păstrează două momente importante:
+
+- `provider_time` – momentul în care furnizorul a generat observația.
+- `accepted_at` – momentul în care sistemul a acceptat observația.
+
+Conform arhitecturii stabilite în laboratoarele anterioare, datele furnizorului pot avea o întârziere de aproximativ 15 minute.
+
+Un preț mai vechi de 20 de minute este considerat indisponibil și nu trebuie afișat ca preț actual.
+
+Sistemul nu înlocuiește niciodată un preț indisponibil cu zero.
+
+---
+
+# 2. Descrierea endpoint-urilor client
+
+## 2.1. Inventarul endpoint-urilor
+
+API-ul este organizat în versiunea `/api/v1/`.
+
+| Acțiunea utilizatorului | Metodă și cale | Parametri sau corp | Succes | Acces |
+|---|---|---|---|---|
+| Vizualizarea pieței | GET `/api/v1/market/overview` | currency | 200 | Public |
+| Vizualizarea Trending | GET `/api/v1/stocks/trending` | limit, cursor | 200 | Public |
+| Filtrarea acțiunilor | GET `/api/v1/stocks` | q, sector, exchange, active, sort, limit, cursor | 200 | Public |
+| Căutarea acțiunilor | GET `/api/v1/stocks/search` | q, limit, cursor | 200 | Public |
+| Detalii despre acțiune | GET `/api/v1/stocks/{symbol}` | symbol | 200 | Public |
+| Ultimul preț | GET `/api/v1/stocks/{symbol}/price` | symbol | 200 | Public |
+| Istoricul prețurilor | GET `/api/v1/stocks/{symbol}/history` | interval, from, to, limit, cursor | 200 | Public |
+| Citirea Watchlist | GET `/api/v1/watchlist` | limit, cursor | 200 | Privat |
+| Adăugarea unei acțiuni | POST `/api/v1/watchlist/items` | symbol | 201 | Privat |
+| Eliminarea unei acțiuni | DELETE `/api/v1/watchlist/items/{symbol}` | symbol | 204 | Privat |
+
+## 2.2. Parametri și validări
+
+Parametrii utilizați de API sunt:
+
+| Parametru | Descriere | Validare |
+|---|---|---|
+| symbol | Simbolul bursier | Obligatoriu, maximum 15 caractere |
+| q | Textul căutat | Între 1 și 100 caractere |
+| sector | Sectorul companiei | Opțional |
+| exchange | Bursa | Implicit NASDAQ |
+| active | Starea acțiunii | Implicit true |
+| sort | Criteriul de sortare | symbol, name, change_percent sau volume |
+| limit | Numărul rezultatelor | Implicit 20, minimum 1, maximum 100 |
+| cursor | Identificatorul paginii următoare | Opțional |
+| interval | Intervalul istoricului | 5m sau 1d |
+| from | Începutul perioadei | Dată validă |
+| to | Sfârșitul perioadei | Dată validă, mai mare decât from |
+
+## 2.3. Modele de cereri și răspunsuri
+
+### A. Market Overview
+
+Request:
+
+```http
+GET /api/v1/market/overview
+```
+
+Response:
+
+```json
+{
+  "market": "NASDAQ",
+  "currency": "USD",
+  "marketStatus": "OPEN",
+  "asOf": "2026-12-01T15:00:03Z",
+  "advancers": 1820,
+  "decliners": 1320,
+  "unchanged": 294,
+  "trendingCount": 20,
+  "dataAvailability": "available"
+}
+```
+
+### B. Trending Stocks
+
+Request:
+
+```http
+GET /api/v1/stocks/trending?limit=2
+```
+
+Response:
+
+```json
+{
+  "items": [
+    {
+      "symbol": "NVDA",
+      "name": "NVIDIA Corporation",
+      "exchange": "NASDAQ",
+      "currency": "USD",
+      "lastPrice": 142.35,
+      "changePercent": 3.8,
+      "volume": 45200000,
+      "trendingRank": 1,
+      "availability": "available",
+      "providerTime": "2026-12-01T15:00:00Z"
+    },
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "exchange": "NASDAQ",
+      "currency": "USD",
+      "lastPrice": 201.25,
+      "changePercent": 1.2,
+      "volume": 22500000,
+      "trendingRank": 2,
+      "availability": "available",
+      "providerTime": "2026-12-01T15:00:00Z"
+    }
+  ],
+  "page": {
+    "limit": 2,
+    "nextCursor": "cursor_002",
+    "hasMore": true
+  }
+}
+```
+
+### C. Filtrarea acțiunilor
+
+Request:
+
+```http
+GET /api/v1/stocks?sector=Technology&exchange=NASDAQ&limit=2
+```
+
+Response:
+
+```json
+{
+  "items": [
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "exchange": "NASDAQ",
+      "sector": "Technology",
+      "currency": "USD",
+      "active": true
+    },
+    {
+      "symbol": "MSFT",
+      "name": "Microsoft Corporation",
+      "exchange": "NASDAQ",
+      "sector": "Technology",
+      "currency": "USD",
+      "active": true
+    }
+  ],
+  "page": {
+    "limit": 2,
+    "nextCursor": null,
+    "hasMore": false
+  }
+}
+```
+
+### D. Căutarea unei acțiuni
+
+Request:
+
+```http
+GET /api/v1/stocks/search?q=apple
+```
+
+Response:
+
+```json
+{
+  "items": [
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "exchange": "NASDAQ",
+      "sector": "Technology",
+      "currency": "USD",
+      "active": true
+    }
+  ],
+  "page": {
+    "limit": 20,
+    "nextCursor": null,
+    "hasMore": false
+  }
+}
+```
+
+### E. Detalii despre o acțiune
+
+Request:
+
+```http
+GET /api/v1/stocks/AAPL
+```
+
+Response:
+
+```json
+{
+  "symbol": "AAPL",
+  "name": "Apple Inc.",
+  "exchange": "NASDAQ",
+  "sector": "Technology",
+  "currency": "USD",
+  "active": true,
+  "instrumentType": "COMMON_STOCK"
+}
+```
+
+### F. Ultimul preț acceptat
+
+Request:
+
+```http
+GET /api/v1/stocks/AAPL/price
+```
+
+Response:
+
+```json
+{
+  "symbol": "AAPL",
+  "price": 201.25,
+  "currency": "USD",
+  "availability": "available",
+  "providerTime": "2026-12-01T15:00:00Z",
+  "acceptedAt": "2026-12-01T15:00:03Z",
+  "ageSeconds": 180,
+  "marketStatus": "OPEN"
+}
+```
+
+Dacă datele sunt mai vechi de 20 de minute, răspunsul va indica indisponibilitatea prețului.
+
+### G. Istoricul prețurilor
+
+Request:
+
+```http
+GET /api/v1/stocks/AAPL/history?interval=5m&from=2026-12-01T14:50:00Z&to=2026-12-01T15:00:00Z
+```
+
+Response:
+
+```json
+{
+  "symbol": "AAPL",
+  "interval": "5m",
+  "currency": "USD",
+  "items": [
+    {
+      "time": "2026-12-01T14:50:00Z",
+      "open": 199.9,
+      "high": 200.4,
+      "low": 199.7,
+      "close": 200.2,
+      "volume": 81000
+    },
+    {
+      "time": "2026-12-01T14:55:00Z",
+      "open": 200.2,
+      "high": 201.4,
+      "low": 200.0,
+      "close": 201.25,
+      "volume": 125000
+    }
+  ],
+  "page": {
+    "limit": 100,
+    "nextCursor": null,
+    "hasMore": false
+  }
+}
+```
+
+### H. Citirea Watchlist
+
+Request:
+
+```http
+GET /api/v1/watchlist
+Authorization: Bearer <access_token>
+```
+
+Response:
+
+```json
+{
+  "watchlistId": "wl_501",
+  "name": "My Watchlist",
+  "items": [
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "addedAt": "2026-12-01T15:05:00Z",
+      "position": 1
+    }
+  ],
+  "page": {
+    "limit": 20,
+    "nextCursor": null,
+    "hasMore": false
+  }
+}
+```
+
+### I. Watchlist goală
+
+Dacă utilizatorul nu a adăugat nicio acțiune, serverul returnează o listă goală.
+
+Response:
+
+```json
+{
+  "watchlistId": "wl_501",
+  "name": "My Watchlist",
+  "items": [],
+  "page": {
+    "limit": 20,
+    "nextCursor": null,
+    "hasMore": false
+  }
+}
+```
+
+### J. Adăugarea unei acțiuni în Watchlist
+
+Request:
+
+```http
+POST /api/v1/watchlist/items
+Authorization: Bearer <access_token>
+Content-Type: application/json
+```
+
+Body:
+
+```json
+{
+  "symbol": "AAPL"
+}
+```
+
+Response:
+
+```json
+{
+  "watchlistItemId": "wli_7001",
+  "symbol": "AAPL",
+  "name": "Apple Inc.",
+  "addedAt": "2026-12-01T15:05:00Z",
+  "position": 1
+}
+```
+
+### K. Eliminarea unei acțiuni din Watchlist
+
+Request:
+
+```http
+DELETE /api/v1/watchlist/items/AAPL
+Authorization: Bearer <access_token>
+```
+
+Response:
+
+```http
+204 No Content
+```
+
+## 2.4. Gestionarea erorilor
+
+Toate erorile folosesc aceeași structură JSON.
 
 Exemplu:
 
-```text
-Cererea 1 -> Dashboard Instance 1
-Cererea 2 -> Dashboard Instance 2
-Cererea 3 -> Dashboard Instance 3
-Cererea 4 -> Dashboard Instance 4
-Cererea 5 -> Dashboard Instance 1
-Cererea 6 -> Dashboard Instance 2
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Parametrul limit trebuie să fie între 1 și 100.",
+    "requestId": "req_8f31"
+  }
+}
 ```
 
-**De ce am ales această metodă?**
+Codurile HTTP utilizate sunt:
 
-- Toate instanțele Dashboard execută aceeași aplicație.
-- Cererile pentru Stock price au un cost de procesare asemănător.
-- Round Robin distribuie uniform numărul de cereri.
-- L7 poate utiliza verificări HTTP de sănătate și disponibilitate pentru a evita transmiterea cererilor către instanțe care nu sunt funcționale.
-
-**Limitarea principală:**
-
-Round Robin distribuie cererile în funcție de numărul acestora, nu în funcție de timpul sau resursele necesare procesării lor.
-
-Dacă unele cereri durează mai mult decât altele, instanțele pot avea încărcări diferite, chiar dacă au primit același număr de cereri.
-
-### 1.4. Datele care trebuie păstrate după pierderea unei instanțe
-
-Instanțele Dashboard trebuie să fie fără stare proprie pentru datele importante ale aplicației (stateless).
-
-Informațiile importante trebuie păstrate în afara instanțelor individuale.
-
-| Tipul informației | Locul de stocare | Trebuie păstrată după pierderea instanței? |
-|---|---|---|
-| Conturile utilizatorilor | User Database | Da |
-| Watchlist-urile utilizatorilor | User Database | Da |
-| Prețurile acceptate ale acțiunilor | Market Data Store | Da |
-| Timpul furnizorului de date | Market Data Store | Da |
-| Prețurile istorice | Market Data Store | Da |
-| Progresul sincronizării | Stocare persistentă | Da |
-| Datele temporare ale cererilor | Memoria instanței | Nu |
-| Calculele temporare | Memoria instanței | Nu |
-| Înregistrările cache L1 | Memoria instanței | Nu |
-
-Cache-ul L1 poate pierde orice înregistrare în orice moment.
-
-Dacă o instanță se oprește, o altă instanță poate reconstrui informațiile din Redis sau din Market Data Store.
-
-Sesiunile utilizatorilor nu trebuie să depindă exclusiv de memoria unei singure instanțe. Informațiile necesare pentru autentificare trebuie să poată fi verificate independent de fiecare instanță.
-
-Astfel, o altă instanță poate continua procesarea cererilor după defectarea uneia dintre ele.
-
----
-
-## 2. Scalarea Market Data Store
-
-### 2.1. Calcularea capacității necesare pentru baza de date
-
-Capacitatea necesară pentru citirea Stock price, inclusiv rezerva de 20%, este de 720 RPS.
-
-Market Data Store are inițial un singur nod, care poate procesa maximum 400 de cereri publice de citire pe secundă, respectând cerința de latență.
-
-Fiecare Read Replica poate procesa, de asemenea, 400 RPS.
-
-Write Leader este rezervat pentru:
-- Scrierea datelor acceptate de la furnizor.
-- Citirile care necesită cea mai recentă valoare acceptată.
-
-Write Leader nu este inclus în capacitatea obișnuită pentru citirile publice.
-
-Calculăm numărul necesar de Read Replicas:
-
-```text
-Număr Read Replicas = ceil(720 / 400)
-
-                    = ceil(1,8)
-
-                    = 2
-```
-
-Verificăm capacitatea totală:
-
-```text
-2 Read Replicas x 400 RPS = 800 RPS
-```
-
-Capacitatea de 800 RPS este suficientă pentru cerința de 720 RPS.
-
-**Decizia finală:**
-
-- 1 Write Leader.
-- 2 Read Replicas.
-- Total: 3 instanțe pentru baza de date.
-- Capacitate totală pentru citirile publice obișnuite: 800 RPS.
-
-Market Data Collector transmite datele acceptate către Write Leader.
-
-Write Leader transmite modificările către cele două Read Replicas.
-
-Citirile obișnuite pentru Stock price și History sunt direcționate către Read Replicas.
-
-Citirile care necesită cea mai recentă valoare acceptată sunt direcționate către Write Leader.
-
-Replicile pot avea întârzieri de sincronizare (replication lag). Din acest motiv, citirile care necesită date foarte recente nu trebuie direcționate către o replică ce nu a primit încă ultimele modificări.
-
-**Limitare în caz de defectare:** Două Read Replicas oferă suficientă capacitate pentru cerința normală de 720 RPS, însă dacă una dintre ele se oprește, replica rămasă poate procesa doar 400 RPS. Pentru a păstra capacitatea de 720 RPS și după pierderea unei replici, ar fi necesară o a treia Read Replica.
-
-### 2.2. Diagrama Container View actualizată
-
-Diagrama păstrează componentele principale din laboratorul 3 și adaugă Load Balancer, patru instanțe Dashboard, Redis și instanțele Market Data Store.
-
-```mermaid
-flowchart TB
-    User["Utilizator autentificat"]
-    Provider["Market Data Provider"]
-
-    subgraph System["Personal Investment Dashboard"]
-
-        Web["Web Application"]
-
-        LB["L7 Load Balancer<br/>Round Robin"]
-
-        subgraph Dashboard["Dashboard Application - 4 instanțe READY"]
-            D1["Dashboard Instance 1<br/>L1 Memory Cache"]
-            D2["Dashboard Instance 2<br/>L1 Memory Cache"]
-            D3["Dashboard Instance 3<br/>L1 Memory Cache"]
-            D4["Dashboard Instance 4<br/>L1 Memory Cache"]
-        end
-
-        Redis[("Redis<br/>Shared L2 Cache")]
-
-        UserDB[("User Database<br/>Conturi și Watchlist-uri")]
-
-        Collector["Market Data Collector"]
-        Scheduler["Scheduler"]
-
-        subgraph MarketStore["Market Data Store"]
-            Leader[("Write Leader<br/>Prețuri acceptate și timpii furnizorului")]
-            R1[("Read Replica 1")]
-            R2[("Read Replica 2")]
-
-            Leader -->|"Modificări replicate"| R1
-            Leader -->|"Modificări replicate"| R2
-        end
-
-        Web -->|"Cereri HTTP"| LB
-
-        LB --> D1
-        LB --> D2
-        LB --> D3
-        LB --> D4
-
-        D1 --> UserDB
-        D2 --> UserDB
-        D3 --> UserDB
-        D4 --> UserDB
-
-        D1 --> Redis
-        D2 --> Redis
-        D3 --> Redis
-        D4 --> Redis
-
-        D1 -->|"Citiri publice obișnuite"| R1
-        D2 -->|"Citiri publice obișnuite"| R2
-        D3 -->|"Citiri publice obișnuite"| R1
-        D4 -->|"Citiri publice obișnuite"| R2
-
-        D1 -->|"Citiri ale ultimei valori"| Leader
-        D2 -->|"Citiri ale ultimei valori"| Leader
-        D3 -->|"Citiri ale ultimei valori"| Leader
-        D4 -->|"Citiri ale ultimei valori"| Leader
-
-        Scheduler --> Collector
-        Collector -->|"Validare și salvare date acceptate"| Leader
-    end
-
-    User --> Web
-    Collector <-->|"Cereri și răspunsuri API"| Provider
-```
-
-### 2.3. Explicarea arhitecturii actualizate
-
-Web Application primește cererile utilizatorilor autentificați și le transmite către L7 Load Balancer.
-
-Load Balancer distribuie cererile HTTP între cele patru instanțe Dashboard READY, folosind metoda Round Robin.
-
-Fiecare instanță Dashboard are propriul cache local L1, stocat în memorie.
-
-Redis este partajat de toate instanțele Dashboard și funcționează ca nivel secund de cache (L2).
-
-User Database păstrează informațiile private, inclusiv conturile și Watchlist-urile utilizatorilor. Aceste informații nu sunt incluse în cache-ul public partajat.
-
-Market Data Store conține un Write Leader și două Read Replicas.
-
-Market Data Collector primește informații de la Market Data Provider, le validează și salvează prețurile acceptate și timpii furnizorului prin Write Leader.
-
-Write Leader transmite modificările către cele două Read Replicas.
-
-Dacă o instanță Dashboard se oprește, o altă instanță poate procesa cererile, deoarece informațiile importante sunt stocate în afara instanței defectate.
-
----
-
-## 3. Memorarea în cache a două operații publice
-
-Am ales două operații publice pentru care se poate utiliza cache:
-
-1. Stock price – prețul acțiunilor.
-2. History – istoricul prețurilor acțiunilor.
-
-Ambele operații conțin informații publice despre piață și nu includ date personale ale utilizatorilor.
-
-Voi utiliza două niveluri de cache:
-
-- **L1:** Cache local în memoria fiecărei instanțe Dashboard.
-- **L2:** Cache Redis partajat între toate instanțele Dashboard.
-
-Ordinea citirii este următoarea:
-
-```text
-Cererea utilizatorului
-        |
-        v
-Verificare L1 local
-        |
-        +---- HIT ----> Returnare rezultat
-        |
-        +---- MISS
-                 |
-                 v
-           Verificare Redis
-                 |
-                 +---- HIT ----> Completare L1 și returnare rezultat
-                 |
-                 +---- MISS
-                          |
-                          v
-                  Citire Market Data Store
-                          |
-                          +---- SUCCES
-                          |       |
-                          |       v
-                          |   Completare Redis și L1
-                          |       |
-                          |       v
-                          |   Returnare rezultat
-                          |
-                          +---- EROARE
-                                  |
-                                  v
-                            Returnare indisponibil
-```
-
-Se utilizează strategia Cache-Aside. Aplicația citește sursa durabilă atunci când ambele niveluri de cache nu conțin rezultatul și completează cache-urile după o citire reușită.
-
-### 3.1. Cazul de utilizare 1: Stock price
-
-**Ce operații repetate elimină cache-ul?**
-
-Mai mulți utilizatori pot solicita aproximativ în același timp prețul aceleiași acțiuni.
-
-Fără cache, fiecare cerere ar necesita o citire din Market Data Store.
-
-Prin memorarea în cache se evită citirile repetate din baza de date pentru același preț public al acțiunii.
-
-Cache-ul conține doar informații publice despre acțiune, precum simbolul, prețul, moneda și marcajele temporale.
-
-**Contractul cache-ului**
-
-| Decizie | Specificație |
+| Cod HTTP | Semnificație |
 |---|---|
-| Cheie | `stock-price:v1:{market}:{symbol}:{currency}` |
-| Exemplu cheie | `stock-price:v1:NASDAQ:AAPL:USD` |
-| Valoare | Simbol, preț, monedă, timpul sursei, cached_at și status |
-| Sursa datelor | Prețurile acceptate din Market Data Store |
-| Durata L1 | 3 secunde |
-| Durata Redis | 10 secunde |
-| Actualitate | Copia din cache este valabilă maximum 10 secunde |
-| Limita datelor vechi | Nu se returnează automat date expirate |
-| Limita sursei | Vârsta maximă acceptată a prețului: 15 minute |
-| Expirare | După 10 secunde, înregistrarea este considerată expirată |
+| 200 | Cerere executată cu succes |
+| 201 | Resursă creată |
+| 204 | Resursă eliminată |
+| 400 | Parametri sau date invalide |
+| 401 | Utilizator neautentificat |
+| 403 | Acces interzis |
+| 404 | Resursa nu a fost găsită |
+| 409 | Conflict, de exemplu acțiunea există deja |
+| 429 | Prea multe cereri |
+| 503 | Serviciu temporar indisponibil |
 
-Cheia include piața, simbolul acțiunii și moneda, deoarece aceste valori pot modifica rezultatul.
+## 2.5. Politicile comune ale API-ului
 
-Nu include ID-ul utilizatorului, deoarece prețul acțiunii este public și identic pentru utilizatorii care solicită aceeași piață, același simbol și aceeași monedă.
+### 1. Versiunea API
 
-Câmpul `source_time` indică momentul în care datele au fost generate de furnizor.
+Versiunea API este inclusă în URL:
 
-Câmpul `cached_at` indică momentul în care aplicația a copiat rezultatul în cache.
+`/api/v1/`
 
-Aceste două marcaje temporale trebuie păstrate separat.
+O modificare compatibilă este adăugarea unui câmp opțional într-un răspuns existent.
 
-**Reguli de actualitate a datelor**
+O modificare incompatibilă este eliminarea unui câmp obligatoriu sau schimbarea tipului acestuia. În acest caz va fi creată o versiune nouă, de exemplu `/api/v2/`.
 
-- Vârsta copiei din cache de maximum 10 secunde: rezultatul poate fi returnat ca fiind disponibil în cache, dacă prețul sursei respectă limita de vechime.
-- Vârsta copiei mai mare de 10 secunde: înregistrarea este considerată expirată și se efectuează o citire din sursa durabilă.
-- Vârsta prețului din sursă de maximum 15 minute: prețul poate fi returnat împreună cu statutul corespunzător al datelor întârziate.
-- Vârsta prețului din sursă mai mare de 15 minute: se returnează mesajul de indisponibilitate.
+### 2. Autentificarea
 
-Un cache recent nu înseamnă automat că prețul furnizat este actual.
+Pentru accesul la resursele private se utilizează autentificarea Bearer JWT.
 
-**Comportamentul în caz de eroare**
+Tokenul este transmis în header:
 
-- L1 indisponibil sau gol: aplicația continuă cu Redis.
-- Redis indisponibil sau gol: aplicația încearcă să citească Market Data Store, dacă există capacitate disponibilă.
-- Market Data Store indisponibil: se returnează `Stock price unavailable`.
-- Preț mai vechi de 15 minute: se returnează `Stock price unavailable`, nu valoarea zero și nici un preț vechi fără avertizare.
-
-### 3.2. Diagrama Sequence pentru Stock price
-
-Diagrama prezintă:
-- O citire reușită din L1.
-- O lipsă în L1 urmată de o citire reușită din Redis.
-- Lipsa datelor în ambele niveluri de cache.
-- Citirea din sursa durabilă și completarea cache-ului.
-- Indisponibilitatea Redis.
-- Indisponibilitatea Market Data Store și returnarea mesajului corespunzător.
-
-```mermaid
-sequenceDiagram
-    actor User as Utilizator
-    participant App as Dashboard Application
-    participant L1 as L1 Local Memory
-    participant Redis as Redis L2
-    participant DB as Market Data Store
-
-    User->>App: Solicită prețul Stock AAPL
-    App->>L1: GET stock-price:v1:NASDAQ:AAPL:USD
-
-    alt L1 conține date valide
-        L1-->>App: Preț Stock din cache
-        App-->>User: Returnează prețul
-    else L1 nu conține date
-        L1-->>App: Înregistrare inexistentă
-        App->>Redis: GET stock-price:v1:NASDAQ:AAPL:USD
-
-        alt Redis conține date valide
-            Redis-->>App: Preț Stock din cache
-            App->>L1: Completează L1 cu cached_at original
-            App-->>User: Returnează prețul
-        else Redis nu conține date
-            Redis-->>App: Înregistrare inexistentă
-            App->>DB: Citește prețul Stock acceptat
-
-            alt Sursa este disponibilă și prețul este valid
-                DB-->>App: Preț și source_time
-                App->>App: Verifică vechimea datelor
-                App->>Redis: SET JSON EX 10
-
-                alt Redis este disponibil
-                    Redis-->>App: OK
-                else Redis indisponibil
-                    Redis--xApp: Eroare la salvarea în cache
-                end
-
-                App->>L1: Completează cache-ul local
-                App-->>User: Returnează prețul și timpul sursei
-
-            else Sursa indisponibilă sau preț prea vechi
-                DB--xApp: Sursa indisponibilă sau date prea vechi
-                App-->>User: Stock price unavailable
-            end
-        end
-    end
+```http
+Authorization: Bearer <access_token>
 ```
 
-Dacă Redis nu este disponibil, aplicația poate continua să citească din Market Data Store, dacă există capacitate disponibilă pentru cererile de rezervă.
+Identitatea utilizatorului este obținută din token, nu din corpul cererii.
 
-O eroare la salvarea în Redis nu anulează o citire reușită din sursa durabilă. Aplicația poate returna rezultatul și îl poate păstra temporar în L1.
+### 3. Paginarea
 
-### 3.3. Cazul de utilizare 2: History
+Pentru liste se utilizează paginarea bazată pe cursor.
 
-**Ce operații repetate elimină cache-ul?**
+Parametrii principali sunt:
 
-Mai mulți utilizatori pot solicita aceleași informații istorice despre prețurile unei acțiuni.
+- `limit` – numărul de rezultate solicitate.
+- `cursor` – identificatorul paginii următoare.
 
-De exemplu, mai mulți utilizatori pot solicita istoricul prețurilor AAPL pentru aceeași perioadă și același interval de timp.
+Răspunsul conține:
 
-Fără cache, Dashboard ar citi repetat aceleași înregistrări istorice din Market Data Store.
+- `nextCursor` – cursorul pentru următoarea pagină.
+- `hasMore` – indică dacă există rezultate suplimentare.
 
-Prin memorarea în cache se evită aceste citiri repetate din baza de date.
+Valoarea implicită pentru limit este 20, iar valoarea maximă este 100.
 
-Pentru acest caz, voi memora în cache lumânări istorice complete de 5 minute.
+### 4. Rate limiting
 
-**Contractul cache-ului**
+În cazul în care serverul returnează codul `429 Too Many Requests`, clientul trebuie să respecte header-ul `Retry-After`.
 
-| Decizie | Specificație |
-|---|---|
-| Cheie | `history:v1:{market}:{symbol}:{interval}:{from}:{to}:{currency}:{adjustment}:{dataset_version}` |
-| Exemplu cheie | `history:v1:NASDAQ:AAPL:5m:2026-11-11T11:00Z:2026-11-11T12:00Z:USD:raw:v1` |
-| Valoare | Simbol, interval, lumânări istorice, timpii sursei și cached_at |
-| Sursa datelor | Prețurile istorice acceptate din Market Data Store |
-| Durata L1 | 30 secunde |
-| Durata Redis | 300 secunde |
-| Actualitate | Copia din cache este valabilă maximum 300 secunde |
-| Limita datelor vechi | Nu se returnează automat date expirate |
-| Expirare | După 300 secunde, înregistrarea este considerată expirată |
+Clientul va utiliza un mecanism de backoff exponențial pentru a evita trimiterea repetată a cererilor.
 
-Cheia include toți parametrii care pot modifica rezultatul istoric:
+### 5. Controlul accesului
 
-- Piața.
-- Simbolul acțiunii.
-- Intervalul de timp.
-- Timpul de început și timpul de sfârșit.
-- Moneda.
-- Modul de ajustare a prețurilor.
-- Versiunea setului de date.
+Watchlist este o resursă privată.
 
-În rezultatul memorat în cache sunt incluse doar lumânările complete de 5 minute. Lumânarea curentă, care nu este încă finalizată, nu este inclusă.
+Serverul verifică proprietarul listei la fiecare citire, adăugare sau eliminare.
 
-Cheia nu conține ID-ul utilizatorului, deoarece informațiile istorice despre piață sunt publice.
+Un utilizator nu poate accesa sau modifica lista altui utilizator.
 
-**Reguli de actualitate a datelor**
+### 6. Integrarea Collector
 
-- Vârsta copiei din cache de maximum 300 secunde: rezultatul poate fi returnat ca fiind actual în limita politicii de cache.
-- Vârsta copiei mai mare de 300 secunde: înregistrarea este considerată expirată și se citește sursa durabilă.
-- Marcajele temporale originale ale sursei sunt păstrate în datele returnate.
-- Salvarea în cache nu modifică timpul reprezentat de o lumânare istorică.
+Collector comunică direct cu furnizorul extern de date bursiere.
 
-**Comportamentul în caz de eroare**
+Aceste apeluri reprezintă integrări interne ale serverului și nu sunt endpoint-uri accesibile browserului.
 
-- L1 indisponibil sau gol: se verifică Redis.
-- Redis indisponibil sau gol: se citește Market Data Store dacă există capacitate disponibilă.
-- Market Data Store indisponibil: se returnează `Historical data unavailable`.
-- Dacă citirea din sursă eșuează, rezultatul nu trebuie înlocuit cu o listă goală sau cu prețuri istorice inventate.
+Procesul este următorul:
 
-### 3.4. Diagrama Sequence pentru History
+1. Collector solicită date de la furnizor.
+2. Datele primite sunt normalizate.
+3. Sunt verificate validitatea și prospețimea datelor.
+4. Înregistrările acceptate sunt salvate în Market Data Store.
+5. Procesele și erorile sunt înregistrate în SyncRun.
+6. API-ul citește datele acceptate și le transmite clientului.
 
-```mermaid
-sequenceDiagram
-    actor User as Utilizator
-    participant App as Dashboard Application
-    participant L1 as L1 Local Memory
-    participant Redis as Redis L2
-    participant DB as Market Data Store
-
-    User->>App: Solicită History AAPL cu interval 5m
-    App->>L1: GET History key
-
-    alt L1 conține date valide
-        L1-->>App: Lumânări istorice din cache
-        App-->>User: Returnează History
-    else L1 nu conține date
-        L1-->>App: Înregistrare inexistentă
-        App->>Redis: GET History key
-
-        alt Redis conține date valide
-            Redis-->>App: Lumânări istorice din cache
-            App->>L1: Completează L1 cu cached_at original
-            App-->>User: Returnează History
-        else Redis nu conține date
-            Redis-->>App: Înregistrare inexistentă
-            App->>DB: Citește lumânările complete de 5 minute
-
-            alt Sursa durabilă este disponibilă
-                DB-->>App: Lumânări istorice și timpii sursei
-                App->>Redis: SET JSON EX 300
-
-                alt Redis este disponibil
-                    Redis-->>App: OK
-                else Redis indisponibil
-                    Redis--xApp: Eroare la salvarea în cache
-                end
-
-                App->>L1: Completează cache-ul local
-                App-->>User: Returnează History
-
-            else Sursa indisponibilă
-                DB--xApp: Date istorice indisponibile
-                App-->>User: Historical data unavailable
-            end
-        end
-    end
-```
-
-### 3.5. De ce sunt potrivite aceste cazuri de utilizare?
-
-Ambele operații selectate conțin informații publice despre piață.
-
-Prin urmare, rezultatele pot fi partajate între utilizatori fără a expune informații personale.
-
-Următoarele informații nu trebuie incluse în cache-ul public partajat:
-
-- Datele conturilor utilizatorilor.
-- Informațiile de autentificare.
-- Watchlist-urile private.
-- Preferințele personale de investiții.
-- Informațiile individuale despre portofoliul utilizatorului.
-
-User Database rămâne sursa durabilă pentru informațiile private ale utilizatorilor.
+Copiile păstrate în cache nu necesită endpoint-uri separate pentru client.
 
 ---
 
-## 4. Regulile de încălzire a cache-ului și de rezervă (Warmup și Fallback)
+# 3. Generarea și verificarea OpenAPI
 
-### 4.1. Încălzirea cache-ului înainte de deschiderea pieței
+## 3.1. Tehnologia utilizată
 
-Înainte de deschiderea pieței, sistemul trebuie să pregătească un număr limitat de chei publice solicitate frecvent.
+Pentru implementarea API-ului am ales FastAPI, deoarece permite:
 
-Pentru Stock price:
+- Definirea rapidă a endpoint-urilor HTTP.
+- Validarea parametrilor și a corpului cererilor.
+- Definirea modelelor de date.
+- Gestionarea erorilor.
+- Generarea automată a documentului OpenAPI.
+- Vizualizarea documentației prin Swagger UI.
 
-- Se selectează maximum 500 dintre cele mai solicitate simboluri publice.
-- Se citesc prețurile acceptate din Market Data Store.
-- Se completează Redis cu prețurile valide.
-- Cache-urile locale L1 sunt completate treptat, pe măsură ce instanțele Dashboard primesc cereri.
+## 3.2. Structura proiectului
 
-Pentru History:
+```text
+Lab5/
+│
+├── main.py
+├── requirements.txt
+├── generate_openapi.py
+├── openapi.json
+└── SOLUTION.md
+```
 
-- Se pregătește același grup limitat de simboluri.
-- Se utilizează un interval standard care reprezintă ultima zi de tranzacționare completă.
-- Se folosește intervalul de 5 minute.
-- Se memorează doar lumânările istorice complete.
+## 3.3. Fișierul requirements.txt
 
-Procesul de warmup nu trebuie să includă informații private ale utilizatorilor sau Watchlist-uri individuale.
+```text
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.8,<3.0
+```
 
-Procesul este limitat prin următoarele reguli:
+## 3.4. Fișierul main.py
 
-- Maximum 500 de simboluri Stock.
-- Maximum 500 de chei History corespunzătoare.
-- Maximum 20 de citiri simultane din sursă.
-- Executare cu prioritate redusă, care se oprește temporar atunci când cererile normale ale utilizatorilor au nevoie de capacitatea disponibilă a bazei de date.
+În fișierul `main.py` sunt definite rutele API, modelele de cereri și răspunsuri, validările, autentificarea și gestionarea erorilor.
 
-Astfel, procesul de warmup nu consumă toate resursele Market Data Store.
+Handler-ele sunt demonstrative (stub-uri). Ele permit verificarea structurii API fără a implementa încă logica completă de acces la baza de date sau integrarea reală cu furnizorul bursier.
 
-### 4.2. Încălzirea cache-ului după recuperare
+## 3.5. Fișierul generate_openapi.py
 
-După repornirea Redis sau după restabilirea disponibilității acestuia, sistemul trebuie să reconstruiască treptat același grup limitat de chei publice solicitate frecvent.
+Acest fișier generează documentul OpenAPI direct din definițiile FastAPI.
 
-Procesul trebuie să respecte următorii pași:
+```python
+import json
+from main import app
 
-1. Identificarea celor mai solicitate chei publice.
-2. Citirea datelor valide din Market Data Store.
-3. Completarea Redis.
-4. Permiterea instanțelor Dashboard să completeze cache-urile L1 prin cereri normale.
-5. Monitorizarea latenței bazei de date și a întârzierii de replicare în timpul recuperării.
+openapi_schema = app.openapi()
 
-Sistemul nu trebuie să încerce să încarce simultan toate simbolurile posibile și toate combinațiile de date istorice.
+with open("openapi.json", "w", encoding="utf-8") as file:
+    json.dump(
+        openapi_schema,
+        file,
+        ensure_ascii=False,
+        indent=2
+    )
 
-### 4.3. Warmup incomplet
+print("Documentul OpenAPI a fost generat cu succes!")
+```
 
-Dacă procesul de warmup nu este finalizat, aplicația continuă să utilizeze strategia normală Cache-Aside.
+## 3.6. Comenzile de instalare și generare
 
-O cheie care lipsește este considerată un cache miss.
+Instalarea dependențelor:
 
-Dashboard încearcă să citească Market Data Store dacă există capacitate disponibilă pentru citirile de rezervă.
+```bash
+pip install -r requirements.txt
+```
 
-Dacă sursa durabilă poate furniza un rezultat valid, utilizatorul îl primește, iar cache-ul este completat.
+Generarea documentului OpenAPI:
 
-Dacă sursa nu poate furniza rezultatul, utilizatorul vede un mesaj explicit de indisponibilitate.
+```bash
+python generate_openapi.py
+```
 
-### 4.4. Capacitate de rezervă epuizată
+Pornirea aplicației:
 
-Defectarea cache-ului poate determina trimiterea unui număr foarte mare de cereri către Market Data Store.
+```bash
+uvicorn main:app --reload
+```
 
-Pentru a evita supraîncărcarea bazei de date, cererile de rezervă către sursă trebuie limitate și controlate.
+Documentația Swagger UI poate fi accesată la:
 
-Market Data Store are o capacitate totală de 800 RPS pentru citirile publice obișnuite.
+```text
+http://127.0.0.1:8000/docs
+```
 
-Sistemul nu trebuie să permită depășirea capacității sigure măsurate.
+Documentul OpenAPI în format JSON poate fi accesat la:
 
-Atunci când limita cererilor de rezervă este atinsă:
+```text
+http://127.0.0.1:8000/openapi.json
+```
 
-- Noile citiri din sursă sunt respinse sau amânate temporar.
-- Aplicația returnează HTTP `503 Service Unavailable`.
-- Răspunsul poate include antetul `Retry-After`.
-- Utilizatorul vede un mesaj care indică indisponibilitatea temporară a serviciului.
-- Aplicația nu returnează un preț invalid sau prea vechi.
+## 3.7. Verificarea documentului OpenAPI
 
-Această regulă protejează Market Data Store în timpul indisponibilității Redis, al pornirii la rece și al unui proces de warmup incomplet.
+După generarea fișierului `openapi.json`, acesta poate fi deschis în Swagger Editor:
+
+https://editor.swagger.io/
+
+Au fost verificate următoarele aspecte:
+
+- Existența tuturor celor 10 endpoint-uri.
+- Corectitudinea metodelor HTTP.
+- Corectitudinea căilor API.
+- Existența modelelor de cereri și răspunsuri.
+- Validarea parametrilor.
+- Structura comună a erorilor.
+- Autentificarea pentru endpoint-urile private.
+- Exemplele pentru liste filtrate.
+- Exemplul pentru o listă goală.
+- Exemplul pentru o eroare de validare.
+
+În cazul în care apar diferențe între documentația OpenAPI și inventarul endpoint-urilor, modificările se fac în fișierul sursă `main.py`, apoi documentul OpenAPI este generat din nou.
 
 ---
 
-## 5. Implementarea căii Redis folosind comenzi
+# 4. Parcurgerea unui flux al clientului
 
-### 5.1. Verificarea conexiunii Redis
+Fluxul analizat este:
 
-După instalarea și pornirea Redis, verificăm dacă serverul este disponibil:
+`Open Trending Stocks → Open Stock Details → Add Stock to Watchlist`
 
-```bash
-redis-cli PING
+Utilizatorul deschide lista Trending, selectează o acțiune pentru a vedea mai multe informații despre aceasta și apoi o adaugă în Watchlist.
+
+## 4.1. Endpoint-urile necesare și ordinea apelurilor
+
+| Ordine | Metodă | Endpoint | Scop |
+|---|---|---|---|
+| 1 | GET | `/api/v1/market/overview` | Obținerea informațiilor generale despre piață |
+| 2 | GET | `/api/v1/stocks/trending` | Obținerea listei Trending |
+| 3 | GET | `/api/v1/stocks/AAPL` | Obținerea detaliilor despre acțiunea selectată |
+| 4 | GET | `/api/v1/stocks/AAPL/price` | Obținerea ultimului preț acceptat |
+| 5 | GET | `/api/v1/stocks/AAPL/history` | Obținerea istoricului prețurilor |
+| 6 | POST | `/api/v1/watchlist/items` | Adăugarea acțiunii în Watchlist |
+
+## 4.2. Desfășurarea fluxului
+
+### Pasul 1. Deschiderea Dashboard-ului
+
+Clientul solicită informațiile generale despre piață:
+
+```http
+GET https://api.investment-dashboard.com/api/v1/market/overview
 ```
 
-Rezultatul așteptat:
+Răspunsul conține starea pieței, numărul acțiunilor în creștere și în scădere și informațiile despre disponibilitatea datelor.
 
-```text
-PONG
+### Pasul 2. Deschiderea listei Trending
+
+Clientul solicită lista acțiunilor cu cea mai mare activitate:
+
+```http
+GET https://api.investment-dashboard.com/api/v1/stocks/trending?limit=20
 ```
 
-Exemplele următoare utilizează date demonstrative pentru a prezenta operațiile de cache.
+Serverul returnează acțiunile ordonate descrescător după scorul Trending.
 
-### 5.2. Comenzile Redis pentru Stock price
+### Pasul 3. Selectarea unei acțiuni
 
-**Pasul 1. Verificarea existenței cheii**
+Utilizatorul selectează acțiunea AAPL.
 
-```bash
-redis-cli GET stock-price:v1:NASDAQ:AAPL:USD
+Clientul solicită informațiile generale:
+
+```http
+GET https://api.investment-dashboard.com/api/v1/stocks/AAPL
 ```
 
-Rezultatul așteptat:
+Răspunsul conține numele companiei, simbolul, bursa, sectorul și moneda.
 
-```text
-(nil)
+### Pasul 4. Obținerea ultimului preț
+
+Pentru a afișa informațiile actuale, clientul solicită:
+
+```http
+GET https://api.investment-dashboard.com/api/v1/stocks/AAPL/price
 ```
 
-Cheia nu există, deci Redis returnează un cache miss.
+Răspunsul conține ultimul preț acceptat, ora furnizorului și vechimea datelor.
 
-**Pasul 2. Citirea din sursa durabilă**
+### Pasul 5. Obținerea istoricului prețurilor
 
-Dashboard citește prețul acceptat AAPL din Market Data Store.
+Pentru graficul evoluției prețului, clientul solicită:
 
-Exemplu de rezultat din sursă:
+```http
+GET https://api.investment-dashboard.com/api/v1/stocks/AAPL/history?interval=5m&from=2026-12-01T14:50:00Z&to=2026-12-01T15:00:00Z
+```
+
+Serverul returnează valorile istorice necesare construirii graficului.
+
+### Pasul 6. Adăugarea în Watchlist
+
+Utilizatorul apasă butonul Add to Watchlist.
+
+Clientul trimite cererea:
+
+```http
+POST https://api.investment-dashboard.com/api/v1/watchlist/items
+Authorization: Bearer <access_token>
+Content-Type: application/json
+```
+
+Body:
 
 ```json
 {
-  "symbol": "AAPL",
-  "price": 271.35,
-  "currency": "USD",
-  "source_time": "2026-11-11T12:00:00Z",
-  "status": "accepted"
+  "symbol": "AAPL"
 }
 ```
 
-Aplicația adaugă câmpul `cached_at`, care reprezintă momentul în care rezultatul este copiat în Redis.
+Dacă operația reușește, serverul returnează codul `201 Created` și informațiile despre noul element.
 
-**Pasul 3. Salvarea rezultatului în Redis**
+## 4.3. Comportamentul interfeței
 
-```bash
-redis-cli SET stock-price:v1:NASDAQ:AAPL:USD '{"symbol":"AAPL","price":271.35,"currency":"USD","source_time":"2026-11-11T12:00:00Z","cached_at":"2026-11-11T12:00:02Z","status":"accepted"}' EX 10
-```
+### În timpul încărcării
 
-Rezultatul așteptat:
+- Se afișează indicatori de încărcare.
+- Lista Trending nu este afișată ca fiind completă până la primirea răspunsului.
+- În pagina unei acțiuni se afișează un indicator pentru preț și grafic.
 
-```text
-OK
-```
+### La încărcarea cu succes
 
-Opțiunea `EX 10` stabilește o perioadă de expirare de 10 secunde.
+- Se afișează informațiile despre piață.
+- Se afișează lista Trending.
+- Se afișează detaliile acțiunii selectate.
+- Se afișează ultimul preț acceptat.
+- Se afișează graficul istoricului.
+- După adăugarea în Watchlist, interfața confirmă operația.
 
-**Valoarea JSON stocată:**
+### În cazul unei liste goale
 
-```json
-{
-  "symbol": "AAPL",
-  "price": 271.35,
-  "currency": "USD",
-  "source_time": "2026-11-11T12:00:00Z",
-  "cached_at": "2026-11-11T12:00:02Z",
-  "status": "accepted"
-}
-```
+Dacă nu există rezultate, interfața afișează un mesaj informativ, de exemplu:
 
-**Pasul 4. Citirea din nou a cheii**
+`Nu au fost găsite acțiuni care să corespundă criteriilor selectate.`
 
-```bash
-redis-cli GET stock-price:v1:NASDAQ:AAPL:USD
-```
+Pentru o Watchlist goală, se afișează:
 
-Rezultatul așteptat: Redis returnează valoarea JSON salvată anterior.
+`Watchlist-ul este gol. Adaugă prima acțiune pentru a o urmări.`
 
-**Pasul 5. Verificarea timpului rămas până la expirare**
+### În cazul unei erori
 
-```bash
-redis-cli TTL stock-price:v1:NASDAQ:AAPL:USD
-```
+- Pentru eroarea 400 se afișează un mesaj despre parametrii incorecți.
+- Pentru eroarea 401 se solicită autentificarea.
+- Pentru eroarea 403 se afișează un mesaj de acces interzis.
+- Pentru eroarea 404 se afișează mesajul că acțiunea nu a fost găsită.
+- Pentru eroarea 429 se respectă timpul indicat în `Retry-After`.
+- Pentru eroarea 503 se afișează un mesaj că serviciul este temporar indisponibil.
 
-Exemplu de rezultat:
-
-```text
-8
-```
-
-Aceasta este o valoare demonstrativă a timpului rămas, exprimat în secunde. Rezultatul real depinde de timpul trecut de la executarea comenzii `SET`.
-
-### 5.3. Comenzile Redis pentru History
-
-**Pasul 1. Verificarea existenței cheii**
-
-```bash
-redis-cli GET history:v1:NASDAQ:AAPL:5m:2026-11-11T11:00Z:2026-11-11T12:00Z:USD:raw:v1
-```
-
-Rezultatul așteptat:
-
-```text
-(nil)
-```
-
-Cheia nu există în Redis.
-
-**Pasul 2. Citirea din sursa durabilă**
-
-Dashboard citește lumânările istorice complete de 5 minute din Market Data Store.
-
-Exemplu de rezultat din sursă:
-
-```json
-{
-  "symbol": "AAPL",
-  "interval": "5m",
-  "currency": "USD",
-  "adjustment": "raw",
-  "bars": [
-    {
-      "time": "2026-11-11T11:50:00Z",
-      "open": 270.80,
-      "high": 271.20,
-      "low": 270.60,
-      "close": 271.00
-    },
-    {
-      "time": "2026-11-11T11:55:00Z",
-      "open": 271.00,
-      "high": 271.50,
-      "low": 270.90,
-      "close": 271.35
-    }
-  ]
-}
-```
-
-Aplicația adaugă marcajul temporal `cached_at` înainte de salvarea rezultatului.
-
-**Pasul 3. Salvarea rezultatului în Redis**
-
-```bash
-redis-cli SET history:v1:NASDAQ:AAPL:5m:2026-11-11T11:00Z:2026-11-11T12:00Z:USD:raw:v1 '{"symbol":"AAPL","interval":"5m","currency":"USD","adjustment":"raw","bars":[{"time":"2026-11-11T11:50:00Z","open":270.80,"high":271.20,"low":270.60,"close":271.00},{"time":"2026-11-11T11:55:00Z","open":271.00,"high":271.50,"low":270.90,"close":271.35}],"cached_at":"2026-11-11T12:00:05Z"}' EX 300
-```
-
-Rezultatul așteptat:
-
-```text
-OK
-```
-
-Opțiunea `EX 300` stabilește o perioadă de expirare de 300 de secunde.
-
-**Valoarea JSON stocată:**
-
-```json
-{
-  "symbol": "AAPL",
-  "interval": "5m",
-  "currency": "USD",
-  "adjustment": "raw",
-  "bars": [
-    {
-      "time": "2026-11-11T11:50:00Z",
-      "open": 270.80,
-      "high": 271.20,
-      "low": 270.60,
-      "close": 271.00
-    },
-    {
-      "time": "2026-11-11T11:55:00Z",
-      "open": 271.00,
-      "high": 271.50,
-      "low": 270.90,
-      "close": 271.35
-    }
-  ],
-  "cached_at": "2026-11-11T12:00:05Z"
-}
-```
-
-**Pasul 4. Citirea din nou a cheii**
-
-```bash
-redis-cli GET history:v1:NASDAQ:AAPL:5m:2026-11-11T11:00Z:2026-11-11T12:00Z:USD:raw:v1
-```
-
-Rezultatul așteptat: Redis returnează valoarea JSON salvată anterior.
-
-**Pasul 5. Verificarea timpului rămas până la expirare**
-
-```bash
-redis-cli TTL history:v1:NASDAQ:AAPL:5m:2026-11-11T11:00Z:2026-11-11T12:00Z:USD:raw:v1
-```
-
-Exemplu de rezultat:
-
-```text
-298
-```
-
-Rezultatul real depinde de timpul trecut de la executarea comenzii `SET`.
-
-### 5.4. De ce TTL-ul Redis nu garantează actualitatea datelor din sursă?
-
-TTL indică doar timpul rămas până când o înregistrare expiră din Redis.
-
-Acesta nu indică momentul în care au fost generate datele originale despre piață.
-
-De exemplu, un preț Stock poate fi copiat în Redis la ora 12:00:02, dar marcajul temporal original al furnizorului poate fi 11:40:00.
-
-Chiar dacă înregistrarea Redis are aproape întreaga perioadă TTL rămasă, prețul original este deja vechi de 20 de minute.
-
-Prin urmare, aplicația trebuie să verifice ambele marcaje temporale:
-
-- `cached_at`: momentul în care valoarea a fost copiată în cache.
-- `source_time`: momentul în care prețul original a fost generat de furnizor.
-
-Marcajul temporal al sursei este necesar pentru respectarea limitei de vechime de 15 minute stabilite în laboratorul 2.
-
-Pentru History trebuie păstrate și marcajele temporale originale ale lumânărilor istorice. Memorarea în cache nu trebuie să modifice perioada reprezentată de o lumânare.
-
-### 5.5. Alegerea metodei de persistență Redis
-
-Aleg varianta **fără persistență pe disc (No disk persistence)** pentru Redis.
-
-Redis este utilizat doar ca un cache temporar, nu ca sursă durabilă a datelor aplicației.
-
-Market Data Store rămâne responsabil pentru păstrarea prețurilor acceptate, a timpilor furnizorului și a datelor istorice.
-
-Dacă Redis se repornește:
-
-1. Redis pornește cu un cache gol.
-2. Înregistrările anterioare din cache nu mai sunt disponibile.
-3. Instanțele Dashboard detectează cache miss.
-4. Aplicația citește Market Data Store dacă există capacitate de rezervă.
-5. Rezultatele obținute cu succes sunt salvate din nou în Redis.
-6. Instanțele Dashboard reconstruiesc treptat cache-urile locale L1.
-
-Datele acceptate despre piață nu se pierd, deoarece acestea rămân păstrate în Market Data Store.
-
-Activarea RDB sau AOF ar putea ajuta la restaurarea unor înregistrări din cache, dar nu este necesară pentru corectitudinea sistemului. Orice înregistrare restaurată trebuie verificată în continuare conform regulilor de actualitate a datelor din sursă.
+Interfața nu trebuie să afișeze valori false sau să transforme prețurile indisponibile în zero.
 
 ---
 
-## 6. Modificări față de deciziile din laboratoarele precedente
+# Concluzie
 
-Laboratorul 4 păstrează deciziile importante stabilite în laboratoarele 2 și 3.
+În cadrul laboratorului 5 am definit modelul de date pentru aplicația Personal Investment Dashboard și am stabilit relațiile dintre entitățile principale.
 
-| Decizie anterioară | Tratament în laboratorul 4 |
-|---|---|
-| Latența P95 pentru citirile corecte trebuie să fie sub 2 secunde | Păstrată |
-| Datele Stock price mai vechi de 15 minute sunt indisponibile | Păstrată |
-| Întârzierea furnizorului este de aproximativ 15 minute | Păstrată |
-| Prețurile lipsă nu trebuie reprezentate prin zero | Păstrată |
-| Datele acceptate despre piață sunt salvate în Market Data Store | Păstrată |
-| Conturile și Watchlist-urile utilizatorilor sunt păstrate în User Database | Păstrată |
-| Citirile obișnuite nu solicită automat date noi de la furnizor | Păstrată |
-| Market Data Collector validează datele înainte de salvare | Păstrată |
-| Dashboard utilizează mai multe instanțe echivalente | Adăugată |
-| L7 Load Balancer cu Round Robin | Adăugată |
-| Write Leader și două Read Replicas | Adăugate |
-| Cache local L1 și Redis L2 | Adăugate |
-| Contracte cache pentru Stock price și History | Adăugate |
-| Reguli pentru warmup și citiri de rezervă | Adăugate |
+Am proiectat endpoint-urile REST necesare pentru vizualizarea pieței, afișarea acțiunilor Trending, filtrarea și căutarea acțiunilor, vizualizarea detaliilor și istoricului prețurilor, precum și gestionarea Watchlist-ului privat.
 
-Principala modificare arhitecturală constă în introducerea scalării orizontale, a replicării pentru citirea bazei de date și a celor două niveluri de cache.
+Am definit modelele de cereri și răspunsuri, regulile de validare, codurile HTTP, autentificarea, paginarea și gestionarea erorilor.
 
-Limitele principale ale sistemului rămân aceleași: Market Data Provider furnizează informații externe, Market Data Collector le validează, iar Market Data Store păstrează datele acceptate.
+Pentru implementare am ales FastAPI, care permite generarea automată a documentului OpenAPI din definițiile sursă. În final, am descris fluxul clientului de la deschiderea listei Trending până la adăugarea unei acțiuni în Watchlist.
 
----
-
-## 7. Concluzie
-
-În cadrul acestui laborator am aplicat conceptele de scalare orizontală, distribuire a cererilor, replicare a bazei de date și memorare în cache pentru sistemul Personal Investment Dashboard.
-
-Calculele au demonstrat că sistemul necesită patru instanțe Dashboard READY pentru a procesa capacitatea de 720 RPS, inclusiv în cazul în care una dintre instanțe se oprește. După pierderea unei instanțe, celelalte trei pot procesa 750 RPS.
-
-Pentru Market Data Store am ales o arhitectură cu un Write Leader și două Read Replicas, care oferă o capacitate totală de 800 RPS pentru citirile publice obișnuite.
-
-Am ales un L7 Load Balancer cu metoda Round Robin, deoarece instanțele Dashboard procesează cereri Stock price cu un cost asemănător și pot primi cereri în mod succesiv.
-
-Am proiectat două cazuri de utilizare pentru cache: Stock price și History. Ambele folosesc memoria locală L1 și un cache Redis partajat. Cheile includ parametrii necesari pentru identificarea datelor publice și nu conțin informații private ale utilizatorilor.
-
-Exemplele Redis demonstrează verificarea existenței unei chei, citirea din sursa durabilă, salvarea valorilor JSON cu timp de expirare, citirea ulterioară a valorilor și verificarea timpului rămas până la expirare.
-
-În final, am definit reguli de warmup și fallback pentru a preveni supraîncărcarea Market Data Store atunci când Redis este indisponibil sau cache-ul este gol.
-
-**Concluzie generală:** Scalarea orizontală mărește capacitatea aplicației, replicile bazei de date reduc presiunea asupra citirilor, iar cache-ul elimină operațiile repetate. Totuși, Market Data Store rămâne sursa principală și durabilă a informațiilor, iar fiecare preț memorat în cache trebuie să respecte în continuare cerințele de actualitate stabilite în laboratoarele precedente.
+Astfel, laboratorul demonstrează legătura dintre modelul de date, proiectarea API-ului, generarea documentației OpenAPI și utilizarea endpoint-urilor de către client.
